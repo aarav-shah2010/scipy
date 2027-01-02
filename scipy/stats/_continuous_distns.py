@@ -8162,85 +8162,30 @@ class t_gen(rv_continuous):
     def _cdf(self, x, df):
         return sc.stdtr(df, x)
 
-    def _logcdf_neg(self, x, df):
-        # x < 0 and 0 < df < inf: use log(stdtr) where linear CDF does not
-        # underflow, and log-domain Gauss continued fraction for 0.5*I_z(a, 1/2)
-        # in the deep tail.
-        cdf = sc.stdtr(df, x)
-        out = np.full_like(x, np.nan, dtype=np.float64)
-        safe = cdf > 1e-100
-        if np.any(safe):
-            out[safe] = np.log(cdf[safe])
-        deep = ~safe
-        if np.any(deep):
-            xd = np.abs(x[deep])
-            dfd = df[deep]
-            a = 0.5 * dfd
-            b = 0.5
-            log_r = 2.0 * np.log(xd) - np.log(dfd)
-            log_z = np.where(
-                log_r < -10.0,
-                -np.log1p(np.exp(log_r)),
-                -np.logaddexp(0.0, log_r),
-            )
-            log_1mz = np.where(
-                log_r > 10.0,
-                -np.log1p(np.exp(-log_r)),
-                -np.logaddexp(0.0, -log_r),
-            )
-            z = np.exp(log_z)
-            # Modified Lentz continued fraction for I_z(a, 0.5)
-            tiny = 1e-300
-            c = np.ones_like(a)
-            d = 1.0 - (a + b) * z / (a + 1.0)
-            d = np.where(np.abs(d) < tiny, tiny, d)
-            d = 1.0 / d
-            h = d.copy()
-            for m in range(1, 300):
-                m_f = float(m)
-                m2 = 2.0 * m_f
-                aa = m_f * (b - m_f) * z / ((a + m2 - 1.0) * (a + m2))
-                d = 1.0 + aa * d
-                c = 1.0 + aa / c
-                d = np.where(np.abs(d) < tiny, tiny, d)
-                c = np.where(np.abs(c) < tiny, tiny, c)
-                d = 1.0 / d
-                h = h * d * c
-                aa = -(a + m_f) * (a + b + m_f) * z / ((a + m2) * (a + m2 + 1.0))
-                d = 1.0 + aa * d
-                c = 1.0 + aa / c
-                d = np.where(np.abs(d) < tiny, tiny, d)
-                c = np.where(np.abs(c) < tiny, tiny, c)
-                d = 1.0 / d
-                delta = d * c
-                h = h * delta
-                if np.all(np.abs(delta - 1.0) < 1e-15):
-                    break
-            out[deep] = (
-                -np.log(2.0) + a * log_z + 0.5 * log_1mz
-                - np.log(a) - sc.betaln(a, 0.5) + np.log(h)
-            )
-        return out
+    def _logcdf_tail(self, x, df):
+        # log(CDF) for x < 0, where the CDF itself may underflow:
+        #   CDF = PDF * (x**2 + df)/(-x*df) * 2F1(1, 1/2; c; -df/x**2)
+        # with c = df/2 + 1. The reciprocal of 2F1 is Gauss's continued fraction
+        # (DLMF 15.7), in which every term is positive, so nothing cancels.
+        # Eight pairs of terms reach double precision where CDF < 1e-100.
+        c = df/2 + 1
+        log_r = 2*np.log(-x) - np.log(df)
+        y = np.exp(-log_r)
+        f = 1.0
+        for n in range(8, 0, -1):
+            f = 1 + n/(c + 2*n - 2) * (c + n - 1.5)/(c + 2*n - 1) * y/f
+            f = 1 + (n - 0.5)/(c + 2*n - 3) * (c + n - 2)/(c + 2*n - 2) * y/f
+        return (np.log(sc.poch(df/2, 0.5)) - 0.5*np.log(np.pi) - np.log(df)
+                - 0.5*log_r - (df - 1)/2*np.logaddexp(0, log_r) - np.log(f))
 
     def _logcdf(self, x, df):
-        x, df = np.broadcast_arrays(
-            np.asarray(x, dtype=np.float64), np.asarray(df, dtype=np.float64)
-        )
-        out = np.full_like(x, np.nan, dtype=np.float64)
-        inf_df = np.isposinf(df)
-        if np.any(inf_df):
-            out[inf_df] = norm._logcdf(x[inf_df])
-        fin_df = ~inf_df & (df > 0)
-        neg = fin_df & (x < 0)
-        zero = fin_df & (x == 0)
-        pos = fin_df & (x > 0)
-        if np.any(neg):
-            out[neg] = self._logcdf_neg(x[neg], df[neg])
-        if np.any(zero):
-            out[zero] = -np.log(2.0)
-        if np.any(pos):
-            out[pos] = np.log1p(-np.exp(self._logcdf_neg(-x[pos], df[pos])))
-        return out
+        tail = (x < 0) & (sc.stdtr(df, x) < 1e-100)
+        return xpx.apply_where(
+            tail, (x, df),
+            lambda x, df: xpx.apply_where(
+                df == np.inf, (x, df),
+                lambda x, df: norm._logcdf(x), self._logcdf_tail),
+            super()._logcdf)
 
     def _sf(self, x, df):
         return sc.stdtr(df, -x)
